@@ -16,6 +16,10 @@ import { getAvailablePaymentMethods } from '../getAvailablePaymentMethods.js';
 import { computeFingerprintFromCart } from '../shipping/computeFingerprint.js';
 import { getShippingProvider } from '../shipping/registry.js';
 import { resolveShippingQuote } from '../shipping/resolveShippingQuote.js';
+import {
+  buildCartTaxAllocation,
+  getCartItemTaxTotal
+} from '../cartTaxAllocation.js';
 import { toPrice } from '../toPrice.js';
 import { buildDefaultParcels } from './packing.js';
 
@@ -174,17 +178,37 @@ export function registerCartBaseFields(fields) {
       key: 'tax_amount',
       resolvers: [
         async function resolver() {
-          // Sum all tax amount from items
+          const allocation = buildCartTaxAllocation(this);
+          if (allocation.applied) {
+            // The line fields keep their display rounding. The cart total
+            // uses the rate-group settlement amount so the invoice and
+            // checkout summary agree to the cent.
+            return toPrice(getCartItemTaxTotal(this, allocation));
+          }
+          // Single-rate carts keep the historical per-line sum unchanged.
           let taxAmount = 0;
           const items = this.getItems();
           items.forEach((i) => {
             taxAmount += i.getData('tax_amount');
           });
-
           return toPrice(taxAmount);
         }
       ],
       dependencies: ['items', 'shipping_tax_amount']
+    },
+    {
+      // Auditable rate-group allocation and rounding difference. Computed
+      // on every build; persisted to `cart.tax_allocation` by saveCart when
+      // the JSONB migration is present (the query builder drops unknown keys
+      // otherwise). Order creation copies it onto the order row and uses
+      // the allocated line taxes for `order_item.tax_amount`.
+      key: 'tax_allocation',
+      resolvers: [
+        async function resolver() {
+          return buildCartTaxAllocation(this);
+        }
+      ],
+      dependencies: ['items', 'discount_amount']
     },
     {
       key: 'tax_amount_before_discount',

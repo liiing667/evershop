@@ -25,6 +25,11 @@ interface ShoppingCart {
   taxAmount: Price!
   taxAmountBeforeDiscount: Price!
   totalTaxAmount: Price!
+  """
+  Auditable rate-group tax allocation: display line rounding, settlement
+  amount, per-line allocated tax and rounding adjustments.
+  """
+  taxAllocation: JSON
   grandTotal: Price!
   shippingMethodName: String
   """
@@ -174,6 +179,8 @@ type Cart implements ShoppingCart {
   taxAmount: Price!
   taxAmountBeforeDiscount: Price!
   totalTaxAmount: Price!
+  """Auditable rate-group tax allocation document."""
+  taxAllocation: JSON
   grandTotal: Price!
   shippingMethodName: String
   shippingMethodData: ShippingMethodData

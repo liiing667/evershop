@@ -103,6 +103,12 @@ type Order implements ShoppingCart {
   taxAmount: Price!
   taxAmountBeforeDiscount: Price!
   totalTaxAmount: Price!
+  """
+  Frozen rate-group tax allocation document. When active, each
+  `order_item.tax_amount` is the allocated settlement share and the document
+  records every line's display value and rounding adjustment.
+  """
+  taxAllocation: JSON
   grandTotal: Price!
   shippingMethodName: String
   """

@@ -17,6 +17,10 @@ import { PaymentStatus } from '../../../types/order.js';
 import addOrderActivityLog from '../../oms/services/addOrderActivityLog.js';
 import { insertOrder } from '../../oms/services/orderNumber.js';
 import { resolveOrderStatus } from '../../oms/services/updateOrderStatus.js';
+import {
+  getAllocatedTaxAmountForLine,
+  type CartTaxAllocation
+} from './cartTaxAllocation.js';
 import { Cart } from './cart/Cart.js';
 import { validateBeforeCreateOrder } from './orderValidator.js';
 
@@ -137,6 +141,14 @@ async function saveOrder<T = CreateOrderResult>(
     defaultShipmentStatus
   );
 
+  let taxAllocation: CartTaxAllocation | null = null;
+  try {
+    taxAllocation =
+      (cart.getData('tax_allocation') as CartTaxAllocation) ?? null;
+  } catch {
+    taxAllocation = null;
+  }
+
   // Save order to DB. Its number is built from the id it gets, so two
   // checkouts at the same time never share one (they used to: both read the
   // same highest order id). Extensions change the number with an
@@ -145,6 +157,10 @@ async function saveOrder<T = CreateOrderResult>(
     connection,
     {
       ...cart.exportData(),
+      // Freeze the audit document with the order. `cart.exportData()` also
+      // carries it, but keep the explicit assignment so the invoice tax and
+      // its line allocation can never drift apart.
+      tax_allocation: taxAllocation,
       // The cart's own times (when the shopper started it, when it last
       // changed) are not the order's: left out, the order gets the time it
       // is placed
@@ -173,15 +189,33 @@ async function saveOrderItems(
   orderId: number,
   connection: PoolClient
 ) {
+  let allocation: CartTaxAllocation | undefined;
+  try {
+    allocation = cart.getData('tax_allocation') as CartTaxAllocation;
+  } catch {
+    // The field is registered in core, but keep order creation working for a
+    // deployment that removes the tax field processor.
+    allocation = undefined;
+  }
   // Save order items
   const items = cart.getItems();
   const savedItems = await Promise.all(
     items.map(async (item) => {
+      const itemData = item.export() as Record<string, any>;
+      const allocatedTaxAmount = getAllocatedTaxAmountForLine(
+        itemData.uuid,
+        allocation
+      );
       await insert('order_item')
         .given({
-          ...item.export(),
+          ...itemData,
           uuid: uuidv4().replace(/-/g, ''),
-          order_item_order_id: orderId
+          order_item_order_id: orderId,
+          // When the rate-group allocation is active, the invoice line uses
+          // the reconciled share; otherwise the legacy display value stays.
+          ...(allocatedTaxAmount === null
+            ? {}
+            : { tax_amount: allocatedTaxAmount })
         })
         .execute(connection);
     })

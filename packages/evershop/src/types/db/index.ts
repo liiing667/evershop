@@ -160,6 +160,13 @@ export interface CartRow {
   updated_at: Date;
   total_tax_amount: string | null;
   no_shipping_required: boolean;
+  /**
+   * Auditable multi-rate tax allocation document computed at cart build.
+   * Shape: `{ applied, policy, groups, lines, displayTaxAmount,
+   * settlementTaxAmount, roundingDifference, ... }`. See
+   * `modules/tax/services/taxAllocation.ts`.
+   */
+  tax_allocation: Record<string, unknown> | null;
 }
 
 export type CartInsert = Omit<
@@ -559,6 +566,11 @@ export interface OrderRow {
   status: string | null;
   no_shipping_required: boolean;
   meta_data: Record<string, unknown>;
+  /**
+   * Frozen copy of the cart's tax allocation document. `order_item.tax_amount`
+   * rows carry the per-line allocated share when `applied` is true.
+   */
+  tax_allocation: Record<string, unknown> | null;
 }
 
 export type OrderInsert = Omit<
