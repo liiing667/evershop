@@ -17,6 +17,20 @@ export * from './setShippingMethod.js';
 // The link that gives a saved cart back to a shopper (abandoned-cart emails)
 export { buildCartRecoveryUrl } from './buildCartRecoveryUrl.js';
 export {
+  findCartRecoveryLinkByToken,
+  hashCartRecoveryToken,
+  markCartRecoveryLinkConfirmed,
+  recordCartRecoveryOpen,
+  revokeCartRecoveryLink,
+  revokeCartRecoveryLinksForCart
+} from './cartRecoveryLink.js';
+export type {
+  CartRecoveryLinkActor,
+  CartRecoveryLinkRow,
+  CartRecoveryLinkStatus,
+  RevokeCartRecoveryLinkInput
+} from './cartRecoveryLink.js';
+export {
   default as removeCartItem,
   hookBeforeRemoveCartItem,
   hookAfterRemoveCartItem

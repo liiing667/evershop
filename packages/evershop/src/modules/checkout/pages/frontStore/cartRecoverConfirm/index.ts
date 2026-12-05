@@ -10,6 +10,7 @@ import {
   restoreCart,
   savedCartItems
 } from '../../../services/cartRecovery.js';
+import { recordCartRecoveryOpen } from '../../../services/cartRecoveryLink.js';
 
 /**
  * `/cart/recover`: the cart recovery link the visitor opened (`cartRecover`
@@ -64,12 +65,17 @@ export default async (
     }
     if (decision.action === 'ready') {
       if (request.method === 'POST') {
-        await restoreCart(decision.cart, visitor, { request });
+        await restoreCart(decision.cart, visitor, { request }, recovery?.token);
         request.session.cartRecovery = { restored: true };
         response.redirect(buildUrl('cart'));
         return;
       }
       status = 'ready';
+      // Record the first/each presentation of a still-active link. This is
+      // observation only: GET never claims the link or moves cart items.
+      await recordCartRecoveryOpen(recovery?.token ?? '').catch((e) => {
+        error(`Cart recovery open record failed: ${(e as Error).message}`);
+      });
       setContextValue(
         request,
         'cartRecoveryItems',

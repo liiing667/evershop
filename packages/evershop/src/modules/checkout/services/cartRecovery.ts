@@ -7,6 +7,10 @@ import { belongsToAnotherCustomer } from './cartSession.js';
 import { createNewCart } from './createNewCart.js';
 import { getMyCart } from './getMyCart.js';
 import { saveCart } from './saveCart.js';
+import {
+  findCartRecoveryLinkByToken,
+  markCartRecoveryLinkConfirmed
+} from './cartRecoveryLink.js';
 
 /**
  * What a cart recovery link (`buildCartRecoveryUrl`) does. The link's route
@@ -77,6 +81,15 @@ export async function decideCartRecovery(
   if (!cart) {
     return { action: 'invalid' };
   }
+  const recoveryLink = await findCartRecoveryLinkByToken(token).catch(
+    () => null
+  );
+  if (recoveryLink?.status === 'revoked') {
+    return { action: 'invalid' };
+  }
+  if (recoveryLink?.status === 'confirmed') {
+    return { action: 'restored' };
+  }
   if (!cart.status) {
     // Closed: by an order (the order keeps its cart_id), or by a restore. A
     // cart given back after an abandoned payment (`cancelAbandonedOrder`) was
@@ -137,7 +150,8 @@ export async function savedCartItems(
 export async function restoreCart(
   saved: RecoverableCart,
   visitor: CartRecoveryVisitor,
-  context: Record<string, unknown> = {}
+  context: Record<string, unknown> = {},
+  recoveryToken?: string
 ): Promise<{ added: number; skipped: number }> {
   let added = 0;
   let skipped = 0;
@@ -157,6 +171,19 @@ export async function restoreCart(
     // Restored (or ordered) a moment ago, by another click
     return { added, skipped };
   }
+  // Record the one-time confirmation against the durable link row. The cart
+  // claim above is the hard concurrency guard; this row is the auditable
+  // binding/revocation state used by the recovery page and operations.
+  await markCartRecoveryLinkConfirmed(recoveryToken, {
+    sessionId: visitor.sessionId,
+    customer: visitor.customer ?? null
+  }).catch((e) => {
+    debug(
+      `Cart recovery confirmation record was not updated: ${
+        (e as Error).message
+      }`
+    );
+  });
 
   // `.where()` returns a node without `.orderBy()`: hold the query
   const itemsQuery = select().from('cart_item');

@@ -47,7 +47,8 @@ class FakeItem {
 
 jest.unstable_mockModule('@evershop/postgres-query-builder', () => ({
   select: (...args: unknown[]) => (qb.select as (...a: unknown[]) => unknown)(...args),
-  update: (...args: unknown[]) => (qb.update as (...a: unknown[]) => unknown)(...args)
+  update: (...args: unknown[]) => (qb.update as (...a: unknown[]) => unknown)(...args),
+  insert: (...args: unknown[]) => (qb.insert as (...a: unknown[]) => unknown)(...args)
 }));
 jest.unstable_mockModule('../../../../lib/postgres/connection.js', () => ({
   pool: {},
@@ -132,11 +133,19 @@ jest.unstable_mockModule('../../services/saveCart.js', () => ({
 
 const { decideCartRecovery, restoreCart, savedCartItems } = await import('../../services/cartRecovery.js');
 const { signCartRecoveryToken } = await import('../../services/cartRecoveryToken.js');
+const {
+  hashCartRecoveryToken,
+  findCartRecoveryLinkByToken,
+  recordCartRecoveryOpen,
+  markCartRecoveryLinkConfirmed,
+  revokeCartRecoveryLink
+} = await import('../../services/cartRecoveryLink.js');
 const { default: resolvers } = await import(
   '../../graphql/types/CartRecovery/CartRecovery.resolvers.js'
 );
 
 const token = signCartRecoveryToken(SAVED.id);
+const tokenHash = hashCartRecoveryToken(token);
 const savedRow = (extra: Record<string, unknown> = {}) => ({
   cart_id: SAVED.id, uuid: SAVED.uuid, sid: OTHER, customer_id: null, status: 1, coupon: null, ...extra
 });
@@ -300,5 +309,131 @@ describe('Query.cartRecoveryStatus / cartRecoveryItems', () => {
     const list = resolvers.Query.cartRecoveryItems;
     expect(list(null, null, { cartRecoveryItems: [{ product_name: 'Cup', line_total: 15 }] })).toEqual([{ productName: 'Cup', lineTotal: 15 }]);
     expect(list(null, null, {})).toEqual([]);
+  });
+});
+
+describe('cart_recovery_link lifecycle (one confirmation and revocation)', () => {
+  const linkRow = (extra: Record<string, unknown> = {}) => ({
+    cart_recovery_link_id: 1001,
+    uuid: 'link-uuid-1',
+    cart_id: SAVED.id,
+    token_hash: tokenHash,
+    status: 'active',
+    expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    first_opened_at: new Date(),
+    opened_count: 1,
+    confirmed_at: null,
+    confirmed_session_id: null,
+    confirmed_customer_id: null,
+    revoked_at: null,
+    revoked_reason: null,
+    revoked_by: null,
+    ...extra
+  });
+
+  it('records the first open and increments later presentations without consuming the link', async () => {
+    seed([savedRow()]);
+
+    const first = await recordCartRecoveryOpen(token);
+    expect(first).toMatchObject({
+      cart_id: SAVED.id,
+      token_hash: tokenHash,
+      status: 'active',
+      opened_count: 1
+    });
+    expect(db.tables.cart_recovery_link).toHaveLength(1);
+
+    const second = await recordCartRecoveryOpen(token);
+    expect(second).toMatchObject({ status: 'active', opened_count: 2 });
+    expect(db.tables.cart_recovery_link[0]).toMatchObject({ opened_count: 2 });
+  });
+
+  it('a revoked link is invalid; a confirmed link is the already-restored terminal state', async () => {
+    seed([savedRow()]);
+    db.tables.cart_recovery_link = [linkRow({ status: 'revoked' })];
+    await expect(decideCartRecovery(token, { sessionId: SID })).resolves.toEqual({ action: 'invalid' });
+
+    db.tables.cart_recovery_link[0].status = 'confirmed';
+    await expect(decideCartRecovery(token, { sessionId: SID })).resolves.toEqual({ action: 'restored' });
+
+    db.tables.cart_recovery_link[0] = linkRow();
+    await expect(decideCartRecovery(token, { sessionId: SID })).resolves.toMatchObject({ action: 'ready' });
+    await expect(findCartRecoveryLinkByToken(token)).resolves.toMatchObject({
+      status: 'active',
+      token_hash: tokenHash
+    });
+  });
+
+  it('confirms an active link once and binds it to the first visitor session', async () => {
+    seed([savedRow()]);
+    db.tables.cart_recovery_link = [linkRow()];
+
+    const first = await markCartRecoveryLinkConfirmed(token, {
+      sessionId: SID,
+      customer: { customer_id: 18 }
+    });
+    expect(first).toMatchObject({ claimed: true, legacy: false });
+    expect(db.tables.cart_recovery_link[0]).toMatchObject({
+      status: 'confirmed',
+      confirmed_session_id: SID,
+      confirmed_customer_id: 18
+    });
+
+    const second = await markCartRecoveryLinkConfirmed(token, {
+      sessionId: OTHER,
+      customer: { customer_id: null }
+    });
+    expect(second).toMatchObject({ claimed: false, legacy: false });
+    expect(db.tables.cart_recovery_link[0]).toMatchObject({
+      status: 'confirmed',
+      confirmed_session_id: SID,
+      confirmed_customer_id: 18
+    });
+  });
+
+  it('revokes only active links for a cart and keeps confirmed history', async () => {
+    seed([savedRow()]);
+    db.tables.cart_recovery_link = [
+      linkRow(),
+      linkRow({
+        cart_recovery_link_id: 1002,
+        uuid: 'link-uuid-2',
+        token_hash: 'confirmed-hash',
+        status: 'confirmed',
+        confirmed_at: new Date(),
+        confirmed_session_id: SID
+      })
+    ];
+
+    const result = await revokeCartRecoveryLink({
+      cartId: SAVED.id,
+      reason: 'order_placed',
+      revokedBy: 'order_placed'
+    });
+
+    expect(db.tables.cart_recovery_link.find((l) => l.cart_recovery_link_id === 1001)).toMatchObject({
+      status: 'revoked',
+      revoked_reason: 'order_placed',
+      revoked_by: 'order_placed'
+    });
+    expect(db.tables.cart_recovery_link.find((l) => l.cart_recovery_link_id === 1002)).toMatchObject({
+      status: 'confirmed',
+      confirmed_session_id: SID
+    });
+    expect(result.links).toHaveLength(2);
+  });
+
+  it('restoreCart marks the token link confirmed after claiming the saved cart', async () => {
+    seed([savedRow(), mineRow()], items(SAVED.id, [5]));
+    db.tables.cart_recovery_link = [linkRow()];
+
+    await restoreCart(savedRow(), { sessionId: SID }, {}, token);
+
+    expect(row(SAVED.id)).toMatchObject({ status: false, sid: null });
+    expect(db.tables.cart_recovery_link[0]).toMatchObject({
+      status: 'confirmed',
+      confirmed_session_id: SID
+    });
+    expect(carts[MINE.uuid].items).toEqual([5]);
   });
 });

@@ -15,6 +15,7 @@ let failDecision = false;
 const restored: Array<{ cart: unknown; visitor: unknown }> = [];
 const context: Record<string, unknown> = {};
 const logged: unknown[] = [];
+const recordOpen = jest.fn(async (_token?: string) => null);
 
 jest.unstable_mockModule('../../services/cartRecovery.js', () => ({
   decideCartRecovery: async (token: string | undefined, visitor: unknown) => {
@@ -26,6 +27,10 @@ jest.unstable_mockModule('../../services/cartRecovery.js', () => ({
     return { added: 0, skipped: 0 };
   },
   savedCartItems: async () => [{ product_name: 'Cup', qty: 2 }]
+}));
+
+jest.unstable_mockModule('../../services/cartRecoveryLink.js', () => ({
+  recordCartRecoveryOpen: recordOpen
 }));
 jest.unstable_mockModule('../../../../lib/router/buildUrl.js', () => ({
   buildUrl: (routeId: string) =>
@@ -81,6 +86,7 @@ beforeEach(() => {
   failDecision = false;
   restored.length = 0;
   logged.length = 0;
+  recordOpen.mockClear();
   for (const key of Object.keys(context)) delete context[key];
 });
 
@@ -105,6 +111,7 @@ describe('/cart/recover', () => {
     expect(context.cartRecoveryItems).toEqual([{ product_name: 'Cup', qty: 2 }]);
     expect(session).toEqual(withToken());
     expect(restored).toEqual([]);
+    expect(recordOpen).toHaveBeenCalledWith('a.b.c');
   });
 
   it('the button (POST): restored, the session remembers it, on to the cart page', async () => {
