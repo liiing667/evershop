@@ -4,6 +4,7 @@ import { addBillingAddress } from './addBillingAddress.js';
 import { addShippingAddress } from './addShippingAddress.js';
 import { getCartByUUID } from './getCartByUUID.js';
 import { createOrder } from './orderCreator.js';
+import { resumeOrderFromCart } from './resumeCheckout.js';
 import { saveCart } from './saveCart.js';
 import { setShippingMethod } from './setShippingMethod.js';
 
@@ -12,6 +13,15 @@ const _checkout = async function checkout(
   data: CheckoutData,
   context: Record<string, unknown> = {}
 ) {
+  // Same recovery as the `POST /orders` endpoint: a retried checkout whose
+  // order already exists (the cart is disabled, the post-creation payment
+  // step failed on the first attempt) resumes that order instead of erroring
+  // on the unloadable cart or producing a second order.
+  const recovery = await resumeOrderFromCart(cartId);
+  if (recovery.resumed) {
+    return recovery.order;
+  }
+
   // Validate if cart is exist (this time we use getCartByUUID function)
   const cart = await getCartByUUID(cartId);
 

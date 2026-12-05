@@ -10,6 +10,7 @@ export * from './pricingSettings.js';
 export * from './checkoutSettings.js';
 export * from './orderCreator.js';
 export * from './orderValidator.js';
+export * from './resumeCheckout.js';
 export * from './addShippingAddress.js';
 export * from './addBillingAddress.js';
 export * from './checkout.js';

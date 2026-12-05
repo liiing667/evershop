@@ -1,4 +1,7 @@
 node_modules
+.npm-cache/
+.pg-env/
+.pgdata/
 .env
 dist
 !packages/create-evershop-app/sample/extensions/sample/dist

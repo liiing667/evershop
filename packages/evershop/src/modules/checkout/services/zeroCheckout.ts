@@ -1,6 +1,7 @@
 import {
   commit,
   getConnection,
+  type PoolClient,
   rollback,
   startTransaction
 } from '@evershop/postgres-query-builder';
@@ -9,7 +10,10 @@ import { pool } from '../../../lib/postgres/connection.js';
 import type { OrderRow } from '../../../types/db/index.js';
 import addOrderActivityLog from '../../oms/services/addOrderActivityLog.js';
 import { markOrderPlaced } from '../../oms/services/markOrderPlaced.js';
-import { updatePaymentStatus } from '../../oms/services/updatePaymentStatus.js';
+import {
+  changeOrderStatus,
+  resolveOrderStatus
+} from '../../oms/services/updateOrderStatus.js';
 import { Cart } from './cart/Cart.js';
 import {
   PaymentMethodValidationContext,
@@ -89,24 +93,78 @@ export function registerZeroCheckoutOrderValidation(): void {
  * so `order_placed` carries the paid order and exists only if the payment
  * status was saved. The `changePaymentStatus` after-hook recomputes
  * `order.status` from the PSO mapping on the same connection.
+ *
+ * Idempotent and resumable. A free order is created in its own transaction
+ * first; this step runs afterwards and can fail after the order row already
+ * committed (a dropped connection, a restart, a transient deadlock). The
+ * client then retries the same `POST /orders` request, and the retry must
+ * finish THIS order instead of creating a second one:
+ *   - the `payment_status` flip is conditional
+ *     (`WHERE payment_status IS DISTINCT FROM 'paid'`) and its RETURNING row
+ *     decides whether the activity log and status projection run, so a retry
+ *     that finds the order already paid adds no second "Payment completed"
+ *     entry and writes no duplicate status-change event;
+ *   - `markOrderPlaced` is one-shot by itself (it only sets `placed_at`
+ *     while it is NULL and emits `order_placed` at most once);
+ *   - every statement is in one transaction, so a failure rolls the whole
+ *     attempt back and leaves the order in a clean retryable state.
  */
 export async function completeZeroCheckoutOrder(orderId: number): Promise<void> {
   const connection = await getConnection(pool);
   try {
     await startTransaction(connection);
-    await updatePaymentStatus(orderId, 'paid', connection);
-    await addOrderActivityLog(
-      orderId,
-      'Payment completed automatically (zero-total order)',
-      false,
-      connection
-    );
+    const flipped = await flipPaymentStatusToPaid(orderId, connection);
+    if (flipped) {
+      await addOrderActivityLog(
+        orderId,
+        'Payment completed automatically (zero-total order)',
+        false,
+        connection
+      );
+      // Same projection the `changePaymentStatus` after-hook performs for a
+      // normal `updatePaymentStatus` call: (paid, current shipment) -> order
+      // status, clamped against any forward progress already made.
+      const order = (await connection.query(
+        `SELECT "shipment_status", "status" FROM "order"
+          WHERE "order_id" = $1`,
+        [orderId]
+      )).rows[0] as { shipment_status: string; status: string | null };
+      await changeOrderStatus(
+        orderId,
+        resolveOrderStatus('paid', order.shipment_status),
+        connection
+      );
+    }
     await markOrderPlaced(orderId, connection);
     await commit(connection);
   } catch (e) {
     await rollback(connection);
     throw e;
   }
+}
+
+/**
+ * Pending -> paid transition that reports whether THIS call performed it.
+ * A single guarded UPDATE: the RETURNING row exists only when the order was
+ * not already `paid`, so the recovery path (a retried `POST /orders` for an
+ * order whose first completion attempt died halfway) cannot write a second
+ * payment-status change or a second activity log.
+ *
+ * @returns true when this call moved the order to `paid`; false when the
+ *          order was already paid (a previous attempt finished the work).
+ */
+async function flipPaymentStatusToPaid(
+  orderId: number,
+  connection: PoolClient
+): Promise<boolean> {
+  const { rows } = await connection.query(
+    `UPDATE "order"
+       SET "payment_status" = 'paid'
+     WHERE "order_id" = $1 AND "payment_status" IS DISTINCT FROM 'paid'
+     RETURNING "order_id"`,
+    [orderId]
+  );
+  return rows.length > 0;
 }
 
 /**
