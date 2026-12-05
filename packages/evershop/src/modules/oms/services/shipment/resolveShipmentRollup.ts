@@ -159,12 +159,27 @@ export function aggregateRollupStats(rows: RawRollupRow[]): RollupStats {
  * fixed in code, mirroring `resolveOrderStatus`'s wildcard-fallback order at
  * `services/updateOrderStatus.ts:65-69`.
  */
-function applyRollupRules(
+export function applyRollupRules(
   order: RollupOrderSummary,
   stats: RollupStats
 ): OrderShipmentRollup {
-  // Short-circuit 1: whole-order cancel.
-  if (order.order_status === 'canceled') return 'canceled';
+  // Short-circuit 1: whole-order cancel — but only when nothing physically
+  // shipped. The payment and order terminals (`payment_status = canceled`,
+  // `status = canceled`) already record the commercial cancellation; this
+  // rollup describes the GOODS and must keep a partially-fulfilled order's
+  // shipping progress visible (partially_shipped / partially_delivered)
+  // instead of stamping "Canceled" over parcels that are in transit or were
+  // delivered. Orders with zero shipping progress still collapse to
+  // `canceled` through the item-math rules below (every item ends up in a
+  // canceled shipment, or no shipment exists at all).
+  if (order.order_status === 'canceled' && !stats.anyShipped) {
+    // Nothing ever shipped: the unshipped remainder is what the cancel
+    // actually retired. Prefer the canceled vocabulary over the plain
+    // `pending` that the item math would otherwise produce for items with no
+    // shipment rows — the admin list must read "Canceled", not "Pending",
+    // for an order whose payment side is already canceled.
+    return 'canceled';
+  }
   // Short-circuit 2: all-digital order. "Fully shipped" is vacuously true.
   if (stats.shippableItemsCount === 0) return 'delivered';
 

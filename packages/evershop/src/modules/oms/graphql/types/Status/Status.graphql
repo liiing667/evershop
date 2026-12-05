@@ -39,10 +39,19 @@ type ShipmentStatus {
   badge: String
   """One of `pending` | `shipped` | `delivered` | `canceled`. Always present on registered shipment statuses."""
   phase: String!
+  """
+  Order-level cancelability, populated on `Order.shipmentStatus` from
+  `oms.order.shipmentRollupCancelable` keyed by the rollup value. Null for a
+  bare per-shipment `Shipment.status`, where cancelability is governed by the
+  phase-transition rules instead.
+  """
+  isCancelable: Boolean
 }
 
 extend type Query {
   shipmentStatusList: [ShipmentStatus]
+  """The seven order-level shipment rollup outputs — drives the admin order-grid filter."""
+  shipmentRollupList: [Status]
   paymentStatusList: [PaymentStatus]
   statusList: [Status]
 }

@@ -107,11 +107,15 @@ export default {
     shipmentStatus: async ({ shipmentStatus }) => {
       // `order.shipment_status` now holds a rollup output: one of `pending`,
       // `partially_shipped`, `shipped`, `partially_delivered`, `delivered`,
-      // `canceled`. The first three and last two are registered in
-      // `oms.order.shipmentStatus` (well, all five technically are except
-      // `partially_*` which are rollup-output-only). To get a single
-      // canonical name/badge for any rollup value we consult `ROLLUP_DISPLAY`,
-      // overridable via `addProcessor('rollupDisplay', ...)`.
+      // `partially_canceled`, `canceled`. The `partially_*` values are
+      // rollup-output-only and never registered in
+      // `oms.order.shipmentStatus`, so name/badge for every rollup value
+      // come from `ROLLUP_DISPLAY` (overridable via
+      // `addProcessor('rollupDisplay', ...)`). Cancelability is a separate,
+      // order-level concern keyed on the rollup vocabulary
+      // (`oms.order.shipmentRollupCancelable`); the CancelButton reads this
+      // flag, so it must be resolved here instead of falling through to
+      // undefined for the rollup-only partial states.
       const { getRollupDisplay } = await import(
         '../../../services/rollupDisplay.js'
       );
@@ -120,10 +124,17 @@ export default {
         name: 'Unknown',
         badge: 'default'
       };
+      const rollupCancelable = getConfig(
+        'oms.order.shipmentRollupCancelable',
+        {}
+      );
       return {
         code: shipmentStatus,
         name: entry.name,
-        badge: entry.badge
+        badge: entry.badge,
+        // Absent config means "not explicitly forbidden" — mirror the
+        // validateStatus() semantics where only an explicit false blocks.
+        isCancelable: rollupCancelable[shipmentStatus] !== false
       };
     },
     paymentStatus: ({ paymentStatus }) => {
@@ -131,7 +142,8 @@ export default {
       const status = statusList[paymentStatus] || {
         name: 'Unknown',
         code: paymentStatus,
-        badge: 'default'
+        badge: 'default',
+        isCancelable: undefined
       };
 
       return {
@@ -139,6 +151,7 @@ export default {
         code: paymentStatus
       };
     },
+    cancellationReason: ({ cancellationReason }) => cancellationReason ?? null,
     status: ({ status }) => {
       const statusList = getConfig('oms.order.status', {});
       const statusObj = statusList[status] || {

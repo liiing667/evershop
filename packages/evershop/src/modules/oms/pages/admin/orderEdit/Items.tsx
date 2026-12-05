@@ -47,6 +47,9 @@ interface ItemsProps {
     items: OrderItem[];
     unshippedItems: UnshippedItem[];
     noShippingRequired: boolean;
+    status: {
+      code: string;
+    } | null;
     createShipmentApi: string;
     shippingMethodData: {
       snapshot?: { carrier?: string | null } | null;
@@ -141,12 +144,19 @@ export default function Items({ order, carriers }: ItemsProps) {
     items,
     unshippedItems,
     noShippingRequired,
+    status,
     createShipmentApi,
     shippingMethodData
   } = order;
 
   const defaultCarrierCode = shippingMethodData?.snapshot?.carrier ?? null;
-  const canCreateShipment = unshippedItems.length > 0 && !noShippingRequired;
+  // A canceled or closed order can never take another shipment: the service
+  // rejects it, and hiding the trigger keeps the UI from offering an action
+  // that errors. The unshipped remainder stays visible as rows/hints below.
+  const fulfillmentClosed =
+    status?.code === 'canceled' || status?.code === 'closed';
+  const canCreateShipment =
+    unshippedItems.length > 0 && !noShippingRequired && !fulfillmentClosed;
 
   // Quick lookup from orderItemId → qtyUnshipped for the "N left to ship" hint.
   const unshippedMap = new Map<number, number>();
@@ -172,6 +182,11 @@ export default function Items({ order, carriers }: ItemsProps) {
             createShipmentApi={createShipmentApi}
             onCreated={() => window.location.reload()}
           />
+        ) : fulfillmentClosed ? (
+          // A canceled/closed order keeps its unshipped rows (with the
+          // "left to ship" hint) but can no longer be fulfilled — don't
+          // claim everything shipped when a remainder is still waiting.
+          <Badge variant="destructive">{_('Fulfillment closed')}</Badge>
         ) : (
           <Badge variant="success">
             <CheckCircle2 className="size-3" />
@@ -200,6 +215,9 @@ export const layout = {
 export const query = `
   query Query {
     order(uuid: getContextValue("orderId")) {
+      status {
+        code
+      }
       noShippingRequired
       createShipmentApi
       shippingMethodData {

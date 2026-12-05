@@ -559,6 +559,13 @@ export interface OrderRow {
   status: string | null;
   no_shipping_required: boolean;
   meta_data: Record<string, unknown>;
+  /**
+   * Free-text reason recorded when the whole order was canceled. NULL while
+   * the order is alive. Survives independently of the order_activity prose
+   * and the order_canceled event, so the admin page/API can show why the
+   * unshipped remainder was canceled on a partially-fulfilled order.
+   */
+  cancellation_reason: string | null;
 }
 
 export type OrderInsert = Omit<

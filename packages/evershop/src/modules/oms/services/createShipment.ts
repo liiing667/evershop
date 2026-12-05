@@ -501,11 +501,13 @@ const createShipmentImpl = async function createShipment(
     throw new Error(`Order not found: ${orderUuid}`);
   }
 
-  // Fulfillment is over for a terminal order (`closed` after a full refund, or
-  // `canceled`) — block creating new shipments. Canceling EXISTING shipments
-  // stays allowed: a terminal order stays terminal (see resolveOrderStatus
-  // precedence), so cancellation no longer trips the order-status recompute.
-  if (isTerminalOrderStatus(order.status)) {
+  // Fulfillment is over for a terminal order (`closed` after a full refund) or
+  // a canceled one — block creating new shipments. `canceled` keeps a `closed`
+  // transition in the status flow so a later full refund can still close the
+  // order, which means isTerminalOrderStatus() alone no longer catches it;
+  // check the status code explicitly. Canceling EXISTING shipments stays
+  // allowed: the order-status recompute clamps instead of throwing.
+  if (isTerminalOrderStatus(order.status) || order.status === 'canceled') {
     throw new Error(
       `Cannot create a shipment for an order in status "${order.status}"`
     );

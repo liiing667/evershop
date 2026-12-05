@@ -51,7 +51,9 @@ async function changeShipmentStatus(
  * persist it. Returns the new rollup value.
  *
  * Called by `updateShipmentStatus` (after every per-shipment status change)
- * and by `cancelOrder` (after cancelling shipments).
+ * and by `cancelOrder` (after the payment side is canceled, so a
+ * partially-fulfilled order keeps its shipping rollup beside the canceled
+ * payment instead of being blanket-stamped `canceled`).
  *
  * **Hookable** at two layers:
  *   - `hookBefore/After('recomputeOrderShipmentStatus')` — wraps the whole

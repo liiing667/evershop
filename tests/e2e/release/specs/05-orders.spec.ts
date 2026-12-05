@@ -9,6 +9,7 @@
 // suite, so statuses are read from the order page where it shows them.
 import type { Page } from '@playwright/test';
 import {
+  adminGraphql,
   adminOrderAndStock,
   call,
   checkoutWorld,
@@ -261,18 +262,28 @@ test('R-ORD-04 The admin cancels an order: it is canceled and its stock comes ba
   expect(after.order.status.code).toBe('canceled');
   expect(after.order.paymentStatus.code).toBe('canceled');
   expect(after.stock, 'the 4 units are back').toBe(20);
+  // The reason is persisted structurally, not only in the activity prose.
+  const reasonView = await withAdminApi((api) =>
+    adminGraphql(
+      api,
+      `query Reason($uuid: String!) { order(uuid: $uuid) { cancellationReason } }`,
+      { uuid: order.uuid }
+    )
+  );
+  expect(reasonView.order.cancellationReason).toBe(
+    'Release check: the customer changed their mind'
+  );
   await waitForMail(order.email, /Your order has been canceled/);
 });
 
 test('R-ORD-05 A canceled order cannot be canceled again (no second restock)', async ({
   adminPage
 }) => {
-  // Known bug, 2.4 issue list #86: the `canceled` payment status has
-  // isCancelable: true (oms/bootstrap.ts), so the button stays, a second
-  // cancel is accepted and the stock comes back twice. test.fail() keeps the
-  // run green while the bug is there and turns it red once the bug is fixed:
-  // the fix removes this line. The first cancel is checked by R-ORD-04.
-  test.fail(true, 'Known bug 86: a canceled order can be canceled again');
+  // 2.4 issue #86: the `canceled` payment status used to keep
+  // isCancelable: true, so a second cancel was accepted and the stock came
+  // back twice. The default now marks `canceled` terminal
+  // (isCancelable: false), the Cancel Button hides, and the API refuses.
+  // The first cancel itself is covered by R-ORD-04.
   const product = await withAdminApi((api) =>
     createProduct(api, world, { price: 15, qty: 10, label: 'Recancel' })
   );
@@ -324,4 +335,228 @@ test('R-ORD-06 The admin refunds a paid COD order in full from the order page: t
   // The page reloads with the new state.
   await expect(adminPage.getByText(`Refunded - ${COD_NAME}`)).toBeVisible();
   await expect(orderStatus(adminPage, 'Closed')).toBeVisible();
+});
+
+/**
+ * Two-shipment rollback check. The regression this guards:
+ *  - after the first shipment was marked delivered, the order grid used to
+ *    read "Delivered" while the remaining units were still waiting;
+ *  - canceling the whole order then overwrote the shipped/delivered
+ *    shipment rows, hid the unshipped quantity, and restocked the full
+ *    ordered qty instead of only the unshipped remainder.
+ * The payment and shipment terminal states must each keep their own say,
+ * and a full refund (R-ORD-06) is still what closes an order.
+ */
+test('R-ORD-07 Two partial shipments keep their states after a whole-order cancel; only the unshipped qty is restocked', async ({
+  adminPage
+}) => {
+  const product = await withAdminApi((api) =>
+    createProduct(api, world, { price: 25, qty: 30, label: 'Split' })
+  );
+  // One line of 4 units so the split is visible on a single Items row.
+  const order = await placeCodOrder(world, [{ product, qty: 4 }]);
+
+  const orderItemId = await withAdminApi(async (api) => {
+    const data = await adminGraphql(
+      api,
+      `query Items($uuid: String!) {
+        order(uuid: $uuid) {
+          items { orderItemId productSku qty }
+          unshippedItems { orderItemId qtyUnshipped }
+        }
+      }`,
+      { uuid: order.uuid }
+    );
+    expect(data.order.unshippedItems[0].qtyUnshipped).toBe(4);
+    return Number(data.order.items[0].orderItemId);
+  });
+
+  // Shipment 1: one unit. The grid must say Partially Shipped, never
+  // Delivered — three units are still unshipped.
+  await withAdminApi((api) =>
+    call(api, 'POST', `/api/orders/${order.uuid}/shipments`, {
+      carrier: 'custom',
+      items: [{ order_item_id: orderItemId, qty: 1 }],
+      notifyCustomer: false
+    })
+  );
+  let view = await withAdminApi((api) =>
+    adminGraphql(
+      api,
+      `query Roll($uuid: String!) { order(uuid: $uuid) {
+        shipmentStatus { code name }
+        unshippedItems { qtyUnshipped }
+        shipments { shipmentId status { code phase } items { qty } }
+      } }`,
+      { uuid: order.uuid }
+    )
+  );
+  expect(view.order.shipmentStatus.code).toBe('partially_shipped');
+  expect(view.order.unshippedItems[0].qtyUnshipped).toBe(3);
+  const firstShipmentId = view.order.shipments[0].shipmentId;
+
+  // Mark shipment 1 delivered: rollup becomes Partially Delivered, and the
+  // order grid badge must show that, not Delivered.
+  await withAdminApi(async (api) => {
+    const list = await adminGraphql(
+      api,
+      `query S($uuid: String!) { order(uuid: $uuid) {
+        shipments { uuid shipmentId markDeliveredApi }
+      } }`,
+      { uuid: order.uuid }
+    );
+    const first = list.order.shipments.find(
+      (s: { shipmentId: number }) => s.shipmentId === firstShipmentId
+    );
+    await call(api, 'POST', first.markDeliveredApi);
+  });
+  view = await withAdminApi((api) =>
+    adminGraphql(
+      api,
+      `query Roll($uuid: String!) { order(uuid: $uuid) {
+        shipmentStatus { code name }
+        shipments { shipmentId status { code phase } }
+      } }`,
+      { uuid: order.uuid }
+    )
+  );
+  expect(view.order.shipmentStatus.code).toBe('partially_delivered');
+  expect(view.order.shipments[0].status.phase).toBe('delivered');
+
+  // Shipment 2: the remaining three units, still in transit.
+  await withAdminApi((api) =>
+    call(api, 'POST', `/api/orders/${order.uuid}/shipments`, {
+      carrier: 'custom',
+      items: [{ order_item_id: orderItemId, qty: 3 }],
+      notifyCustomer: false
+    })
+  );
+  view = await withAdminApi((api) =>
+    adminGraphql(
+      api,
+      `query Roll($uuid: String!) { order(uuid: $uuid) {
+        shipmentStatus { code }
+        unshippedItems { qtyUnshipped }
+        shipments { shipmentId status { code phase } items { qty } }
+      } }`,
+      { uuid: order.uuid }
+    )
+  );
+  // Every unit is now committed, but one was delivered while the other three
+  // are still in transit: any:delivered outranks all:shipped in the rollup
+  // rules, so this reads partially_delivered, never a plain shipped/delivered.
+  expect(view.order.shipmentStatus.code).toBe('partially_delivered');
+  expect(view.order.unshippedItems).toHaveLength(0);
+  expect(view.order.shipments).toHaveLength(2);
+
+  // Whole-order cancel with a reason. Nothing is unshipped anymore, so no
+  // stock moves; both shipment rows keep their physical states.
+  const before = await withAdminApi((api) =>
+    adminOrderAndStock(api, order.uuid, product.id)
+  );
+  const reason = 'Release check: carrier lost the second parcel paperwork';
+  await withAdminApi((api) =>
+    call(api, 'POST', `/api/orders/${order.uuid}/cancel`, { reason })
+  );
+
+  const after = await withAdminApi((api) =>
+    adminOrderAndStock(api, order.uuid, product.id)
+  );
+  expect(after.order.status.code).toBe('canceled');
+  expect(after.order.paymentStatus.code).toBe('canceled');
+  expect(after.stock, 'nothing unshipped → no restock').toBe(before.stock);
+
+  // The order page keeps both shipments and their phases, the delivered one
+  // first, and shows the structured cancellation reason.
+  await adminPage.goto(`/admin/order/edit/${order.uuid}`);
+  const shipments = card(adminPage, 'Shipments');
+  await expect(shipments).toContainText('Delivered');
+  await expect(shipments).toContainText('Shipped');
+  await expect(adminPage.getByText(reason)).toBeVisible();
+  await expect(orderStatus(adminPage, 'Canceled')).toBeVisible();
+
+  // The grid row still carries the payment/shipment split, and a second
+  // cancel is refused (R-ORD-05 family).
+  await adminPage.goto(
+    `/admin/orders?keyword=${encodeURIComponent(order.email)}`
+  );
+  const row = adminPage
+    .getByRole('row')
+    .filter({ hasText: `#${order.orderNumber}` });
+  // Payment terminal and shipment terminal each keep their own say: the
+  // payment/order side is Canceled while the goods-side rollup still reports
+  // the partial delivery instead of being overwritten.
+  await expect(row).toContainText('Canceled');
+  await expect(row).toContainText('Partially Delivered');
+  await withAdminApi(async (api) => {
+    const again = await api.post(`/api/orders/${order.uuid}/cancel`, {
+      data: { reason: 'Release check: must be refused' }
+    });
+    expect(again.ok(), 'a second cancel is refused').toBe(false);
+  });
+});
+
+/**
+ * The unshipped-remainder half of the rollback: ship one of four units,
+ * then cancel. The three unshipped units return to stock and keep an
+ * unshipped count on the order; the one shipped unit never comes back.
+ */
+test('R-ORD-08 A whole-order cancel after a partial shipment restocks only the unshipped remainder', async () => {
+  const product = await withAdminApi((api) =>
+    createProduct(api, world, { price: 25, qty: 40, label: 'Remainder' })
+  );
+  const order = await placeCodOrder(world, [{ product, qty: 4 }]);
+  const before = await withAdminApi((api) =>
+    adminOrderAndStock(api, order.uuid, product.id)
+  );
+  expect(before.stock).toBe(36);
+
+  const orderItemId = await withAdminApi(async (api) => {
+    const data = await adminGraphql(
+      api,
+      `query Items($uuid: String!) {
+        order(uuid: $uuid) { items { orderItemId } }
+      }`,
+      { uuid: order.uuid }
+    );
+    return Number(data.order.items[0].orderItemId);
+  });
+  await withAdminApi((api) =>
+    call(api, 'POST', `/api/orders/${order.uuid}/shipments`, {
+      carrier: 'custom',
+      items: [{ order_item_id: orderItemId, qty: 1 }],
+      notifyCustomer: false
+    })
+  );
+  await withAdminApi((api) =>
+    call(api, 'POST', `/api/orders/${order.uuid}/cancel`, {
+      reason: 'Release check: remainder canceled'
+    })
+  );
+
+  const after = await withAdminApi((api) =>
+    adminOrderAndStock(api, order.uuid, product.id)
+  );
+  // 36 + the three unshipped units; the shipped unit stays with the carrier.
+  expect(after.stock).toBe(39);
+  expect(after.order.status.code).toBe('canceled');
+  const detail = await withAdminApi((api) =>
+    adminGraphql(
+      api,
+      `query Detail($uuid: String!) { order(uuid: $uuid) {
+        cancellationReason
+        shipments { status { code phase } items { qty } }
+        unshippedItems { qtyUnshipped }
+      } }`,
+      { uuid: order.uuid }
+    )
+  );
+  expect(detail.order.cancellationReason).toBe(
+    'Release check: remainder canceled'
+  );
+  expect(detail.order.shipments[0].status.phase).toBe('shipped');
+  expect(detail.order.shipments[0].items[0].qty).toBe(1);
+  // The three never-shipped units stay visibly unshipped on the order even
+  // though its payment side is now canceled — the shipped unit keeps its row.
+  expect(detail.order.unshippedItems[0].qtyUnshipped).toBe(3);
 });

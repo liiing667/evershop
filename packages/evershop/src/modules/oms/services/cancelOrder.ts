@@ -1,11 +1,11 @@
 import {
   commit,
-  execute,
   getConnection,
   PoolClient,
   rollback,
   select,
-  startTransaction
+  startTransaction,
+  update
 } from '@evershop/postgres-query-builder';
 import { emit } from '../../../lib/event/emitter.js';
 import { error } from '../../../lib/log/logger.js';
@@ -16,6 +16,11 @@ import { OrderRow, PaymentTransactionRow } from '../../../types/db/index.js';
 import { PaymentStatus } from '../../../types/order.js';
 import { getPaymentMethodFactory } from '../../checkout/services/getAvailablePaymentMethods.js';
 import addOrderActivityLog from './addOrderActivityLog.js';
+import { recomputeOrderShipmentStatus } from './recomputeOrderShipmentStatus.js';
+import {
+  computeRestockQuantities,
+  sumRestockByProduct
+} from './shipment/restock.js';
 import { updatePaymentStatus } from './updatePaymentStatus.js';
 import { updateShipmentStatus } from './updateShipmentStatus.js';
 
@@ -25,8 +30,9 @@ import { updateShipmentStatus } from './updateShipmentStatus.js';
  *
  *   - Payment side: `oms.order.paymentStatus[code].isCancelable`. Per-status
  *     boolean. Payment statuses don't have phases or rollups, so the flag
- *     stays per-status here. Defaults: pending/canceled cancelable, paid
- *     not.
+ *     stays per-status here. Defaults: pending cancelable; paid and
+ *     canceled terminal (not cancelable — re-canceling a canceled order
+ *     used to restock it twice, 2.4 issue #86).
  *
  *   - Shipment side: `oms.order.shipmentRollupCancelable[rollupValue]`. The
  *     map is keyed on the ORDER's rollup value (`order.shipment_status`),
@@ -84,21 +90,57 @@ async function updatePaymentStatusToCancel(
   await updatePaymentStatus(orderID, 'canceled', connection);
 }
 
+/**
+ * Persist the cancellation reason on the order row. The activity log keeps
+ * the human-readable comment as before, but the structured column survives
+ * log cleanup and gives the admin page / GraphQL API a stable field to read,
+ * including on a partially-fulfilled order whose shipped remainder stays
+ * visible after the whole-order cancel. An empty/whitespace reason is stored
+ * as NULL so "no reason given" and "reason given" stay distinguishable.
+ */
+async function persistCancellationReason(
+  orderID: number,
+  reason: string | undefined,
+  connection: PoolClient
+) {
+  const trimmed = reason?.trim();
+  await update('order')
+    .given({ cancellation_reason: trimmed ? trimmed : null })
+    .where('order_id', '=', orderID)
+    .execute(connection);
+}
+
 async function updateShipmentStatusToCancel(
   orderID: number,
   connection: PoolClient
 ) {
-  // Multi-shipment world: cancel each non-terminal shipment individually. The
-  // rollup short-circuits to `'canceled'` because `order.status` is set to
-  // `'canceled'` immediately after this in the same transaction. See
-  // wiki/multi-shipment-design.md → Services → cancelOrder integration.
+  // Whole-order cancel must NOT overwrite shipments that have physically left
+  // the warehouse. A shipment row exists iff something was actually shipped
+  // (the model has no pre-ship `pending` phase — every row starts in the
+  // `shipped` phase), and both `shipped` and `delivered` represent goods the
+  // customer may already hold. Canceling those rows here used to hide the
+  // fulfilled part of a partially-fulfilled order: the Shipments card flipped
+  // every row to "Canceled" even though a parcel was in transit.
+  //
+  // So whole-order cancel only touches shipments in a registered phase that
+  // is neither shipped, delivered nor already canceled. With the default
+  // registry (shipped/delivered/canceled only) that set is empty — the
+  // unshipped REMAINDER has no shipment row by construction, and its fate is
+  // represented by the order-level payment/order cancellation plus the
+  // quantity-based restock below. An extension that registers a pre-shipment
+  // phase in the future still gets those rows canceled here.
   const { getConfig } = await import('../../../lib/util/getConfig.js');
   const list = getConfig('oms.order.shipmentStatus', {}) as unknown as Record<
     string,
     { phase: string }
   >;
   const cancelableStatuses = Object.entries(list)
-    .filter(([, d]) => d.phase !== 'delivered' && d.phase !== 'canceled')
+    .filter(
+      ([, d]) =>
+        d.phase !== 'shipped' &&
+        d.phase !== 'delivered' &&
+        d.phase !== 'canceled'
+    )
     .map(([code]) => code);
   if (cancelableStatuses.length === 0) return;
 
@@ -113,19 +155,91 @@ async function updateShipmentStatusToCancel(
 }
 
 async function reStockAfterCancel(orderID: number, connection: PoolClient) {
-  const orderItems = await select()
-    .from('order_item')
-    .where('order_item_order_id', '=', orderID)
-    .execute(connection, false);
+  // Restock only the quantity that never actually shipped. A partially
+  // fulfilled order keeps the fulfilled quantity out of the warehouse —
+  // adding the full ordered qty back used to mint stock for goods already in
+  // the customer's hands. Shipped and delivered shipments both count as
+  // "committed"; canceled shipments released their items already and so do
+  // not count.
+  const { getConfig } = await import('../../../lib/util/getConfig.js');
+  if (getConfig('oms.order.reStockAfterCancellation', true) === false) {
+    return;
+  }
+  const list = getConfig('oms.order.shipmentStatus', {}) as unknown as Record<
+    string,
+    { phase: string }
+  >;
+  const committedStatuses = Object.entries(list)
+    .filter(([, d]) => d.phase === 'shipped' || d.phase === 'delivered')
+    .map(([code]) => code.replace(/'/g, "''"));
+  if (committedStatuses.length === 0) {
+    // No registered shipped/delivered phase: nothing can be committed, so
+    // every ordered unit is unshipped and goes back. Keep the simple path
+    // rather than emitting an IN (NULL) that never matches.
+    await connection.query(
+      `UPDATE product_inventory pi
+          SET qty = pi.qty + back.unshipped
+         FROM (
+           SELECT product_id, SUM(qty) AS unshipped
+             FROM order_item
+            WHERE order_item_order_id = $1
+            GROUP BY product_id
+         ) back
+        WHERE pi.product_inventory_product_id = back.product_id
+          AND pi.manage_stock = TRUE
+          AND back.unshipped > 0`,
+      [orderID]
+    );
+    return;
+  }
 
-  await Promise.all(
-    orderItems.map(async (orderItem) => {
-      await execute(
-        connection,
-        `UPDATE product_inventory SET qty = qty + ${orderItem.qty} WHERE product_inventory_product_id = ${orderItem.product_id}`
-      );
-    })
+  // Read the same GROUP BY rows the rollup uses, run the pure quantity math
+  // (unit-tested in shipment/restock), then apply the per-product totals.
+  // Parameterized throughout — the old code interpolated qty/product_id into
+  // the SQL string.
+  const result = await connection.query(
+    `SELECT oi.order_item_id,
+            oi.product_id,
+            oi.qty AS qty_ordered,
+            s.status,
+            SUM(si.qty) AS qty
+       FROM order_item oi
+       LEFT JOIN shipment_item si ON si.order_item_id = oi.order_item_id
+       LEFT JOIN shipment s       ON s.shipment_id    = si.shipment_id
+      WHERE oi.order_item_order_id = $1
+      GROUP BY oi.order_item_id, oi.product_id, oi.qty, s.status`,
+    [orderID]
   );
+  const rows = result.rows as Array<{
+    order_item_id: number;
+    product_id: number;
+    qty_ordered: number | string;
+    status: string | null;
+    qty: number | string | null;
+  }>;
+  const lines = sumRestockByProduct(
+    // Delegate the per-item arithmetic to the shared pure helper.
+    computeRestockQuantities(
+      rows.map((r) => ({
+        order_item_id: r.order_item_id,
+        product_id: r.product_id,
+        qty_ordered: Number(r.qty_ordered),
+        status: r.status,
+        qty: r.qty === null ? null : Number(r.qty)
+      })),
+      committedStatuses
+    )
+  );
+  for (const line of lines) {
+    await connection.query(
+      `UPDATE product_inventory
+          SET qty = qty + $1
+        WHERE product_inventory_product_id = $2
+          AND manage_stock = TRUE`,
+      // Mirror the placement trigger: only managed stock is held/restored.
+      [line.unshipped, line.product_id]
+    );
+  }
 }
 
 /**
@@ -199,6 +313,18 @@ async function cancelOrder(uuid: string, reason: string | undefined) {
     );
     await hookable(updateShipmentStatusToCancel, { order })(
       order.order_id,
+      connection
+    );
+    // Recompute the goods-side rollup inside the transaction. The rollup no
+    // longer blanket-short-circuits to `canceled` when something shipped, so
+    // the stored `order.shipment_status` has to be re-projected here: a
+    // partially-fulfilled order keeps partially_shipped / partially_delivered
+    // beside its canceled payment, while an unshipped order collapses to
+    // `canceled`. The changeShipmentStatus hook then re-derives order.status.
+    await recomputeOrderShipmentStatus(order.order_id, connection);
+    await hookable(persistCancellationReason, { order })(
+      order.order_id,
+      reason,
       connection
     );
     await addOrderActivityLog(

@@ -123,7 +123,7 @@ Actions.propTypes = {
 export default function OrderGrid({
   orders: { items: orders, total, currentFilters = [] },
   paymentStatusList,
-  shipmentStatusList
+  shipmentRollupList
 }) {
   const page = currentFilters.find((filter) => filter.key === 'page')
     ? parseInt(currentFilters.find((filter) => filter.key === 'page').value, 10)
@@ -238,7 +238,7 @@ export default function OrderGrid({
                         <SelectContent>
                           <SelectGroup>
                             <SelectLabel>{_('Shipment Status')}</SelectLabel>
-                            {shipmentStatusList.map((status, index) => (
+                            {shipmentRollupList.map((status, index) => (
                               <SelectItem key={index} value={status.code}>
                                 {status.name}
                               </SelectItem>
@@ -508,7 +508,7 @@ OrderGrid.propTypes = {
       name: PropTypes.string.isRequired
     })
   ).isRequired,
-  shipmentStatusList: PropTypes.arrayOf(
+  shipmentRollupList: PropTypes.arrayOf(
     PropTypes.shape({
       code: PropTypes.string.isRequired,
       name: PropTypes.string.isRequired
@@ -561,7 +561,7 @@ export const query = `
       code
       name
     }
-    shipmentStatusList {
+    shipmentRollupList {
       code
       name
     }

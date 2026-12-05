@@ -117,11 +117,13 @@ export function resolveOrderStatus(
 
 /**
  * Whether an order status is terminal — no further lifecycle progression. A
- * terminal status has an empty `next` transition list (`closed`, `canceled` in
- * the defaults). Used to gate fulfillment actions declaratively: a shipment
- * cannot be created for a terminal order (a fully-refunded order is `closed`; a
- * canceled order is `canceled`). Reuses the status-flow config, so extensions
- * that register their own terminal statuses are covered automatically.
+ * terminal status has an empty `next` transition list (`closed` in the
+ * defaults). `canceled` is NOT strictly terminal anymore: it keeps a
+ * `closed` transition so a full refund that lands after a cancellation can
+ * still close the order ("a full refund still closes the order").
+ * createShipment therefore checks for `canceled` explicitly alongside this
+ * helper. Reuses the status-flow config, so extensions that register their
+ * own terminal statuses are covered automatically.
  */
 export function isTerminalOrderStatus(
   status: string | null | undefined
@@ -146,9 +148,10 @@ export function isTerminalOrderStatus(
  *
  * Rules, in order:
  *   1. No current status yet (brand-new order) → accept the candidate.
- *   2. Current status is terminal (`closed`/`canceled` — empty `next`) → keep
- *      it. A refunded order stays `closed` however its shipments move; a
- *      canceled order stays `canceled`.
+ *   2. Current status is the fully-terminal `closed` (empty `next`) → keep it
+ *      however shipments move. `canceled` is not sticky here: it still moves
+ *      forward to `closed` on a later full refund, while backward projections
+ *      are caught by rule 3.
  *   3. Candidate sorts *before* the current status in the flow → keep current
  *      (no revert).
  *   4. Otherwise → adopt the candidate (forward progress).

@@ -34,7 +34,8 @@ const baseDefaults = {
       new: { name: 'New', badge: 'default', isDefault: true, next: ['processing', 'canceled'] },
       processing: { name: 'Processing', badge: 'default', next: ['completed', 'canceled'] },
       completed: { name: 'Completed', badge: 'success', next: ['closed'] },
-      canceled: { name: 'Canceled', badge: 'destructive', next: [] },
+      // canceled can still reach closed (full refund after cancellation).
+      canceled: { name: 'Canceled', badge: 'destructive', next: ['closed'] },
       closed: { name: 'Closed', badge: 'outline', next: [] }
     },
     psoMapping: {
@@ -134,7 +135,9 @@ describe('psoMapping precedence — payment-terminal dominates', () => {
 describe('isTerminalOrderStatus', () => {
   it('is true for statuses with no next transitions', () => {
     expect(isTerminalOrderStatus('closed')).toBe(true);
-    expect(isTerminalOrderStatus('canceled')).toBe(true);
+    // canceled keeps a `closed` transition so a later full refund can still
+    // close the order; only closed is strictly terminal now.
+    expect(isTerminalOrderStatus('canceled')).toBe(false);
   });
 
   it('is false for statuses that can still progress', () => {
@@ -149,9 +152,9 @@ describe('isTerminalOrderStatus', () => {
 });
 
 // A representative topo-sorted flow (see baseDefaults.status). Terminal
-// statuses sort last; the exact order between `closed` and `canceled` doesn't
-// matter to these cases — the terminal-sticky rule short-circuits first.
-const FLOW = ['new', 'processing', 'completed', 'closed', 'canceled'];
+// statuses sort last. `canceled` keeps a `closed` transition (full refund
+// after cancellation), so the Topo sort places closed after canceled.
+const FLOW = ['new', 'processing', 'completed', 'canceled', 'closed'];
 
 describe('clampOrderStatus (Stage 2 — lifecycle clamp)', () => {
   it('accepts the candidate for a brand-new order (no current status)', () => {
@@ -175,6 +178,14 @@ describe('clampOrderStatus (Stage 2 — lifecycle clamp)', () => {
     // back the cancel. The clamp holds `closed`, so the cancel commits.
     expect(clampOrderStatus('processing', 'closed', FLOW)).toBe('closed');
     expect(clampOrderStatus('completed', 'closed', FLOW)).toBe('closed');
+  });
+
+  it('lets a full refund move a canceled order to closed', () => {
+    // `<method>_refunded → closed` must remain reachable after a
+    // cancellation ("a full refund still closes the order"). The canceled
+    // status therefore keeps `closed` in its next list; only `closed` itself
+    // is sticky. A backward projection still holds.
+    expect(clampOrderStatus('closed', 'canceled', FLOW)).toBe('closed');
     expect(clampOrderStatus('processing', 'canceled', FLOW)).toBe('canceled');
     expect(clampOrderStatus('new', 'canceled', FLOW)).toBe('canceled');
   });

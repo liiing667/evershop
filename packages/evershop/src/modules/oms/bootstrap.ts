@@ -272,7 +272,11 @@ export default () => {
         canceled: {
           name: 'Canceled',
           badge: 'destructive',
-          isCancelable: true
+          // A canceled payment is terminal: offering (and accepting) another
+          // cancel restocked the same order twice (release check R-ORD-05,
+          // 2.4 issue #86). The order-level shipment rollup can still be
+          // cancelable independently — this flag gates the payment side only.
+          isCancelable: false
         }
       },
       status: {
@@ -295,7 +299,11 @@ export default () => {
         canceled: {
           name: 'Canceled',
           badge: 'destructive',
-          next: []
+          // A full refund can still close a canceled order: the payment
+          // terminal (`<method>_refunded → closed`) must be reachable after
+          // a cancellation, matching "a full refund still closes the order".
+          // The reverse never happens — closed stays terminal below.
+          next: ['closed']
         },
         closed: {
           name: 'Closed',
@@ -387,12 +395,14 @@ export default () => {
 
   // Order status is derived: whenever payment or shipment status changes, we
   // re-project (payment, shipment) -> order status and let `changeOrderStatus`
-  // clamp the result against where the order already is. The clamp holds a
-  // terminal order terminal and never reverts, so these hooks no longer throw
-  // when the projection "can't move" — a shipment cancel on a refunded (closed)
-  // order commits, and the order simply stays closed. Do NOT re-add
-  // terminal-sticky throw-guards here: they coupled a harmless projection result
-  // to a rollback of the merchant's actual action. See
+  // clamp the result against where the order already is. `closed` is the one
+  // fully sticky state (a refunded order never leaves it); `canceled` can
+  // still move forward to `closed` when a full refund lands afterward, which
+  // is why its status flow keeps `closed` in `next`. The clamp never reverts
+  // and no longer throws when a projection "can't move" — a shipment change
+  // on a closed order commits and the order simply stays closed. Do NOT re-add
+  // terminal-sticky throw-guards here: they coupled a harmless projection
+  // result to a rollback of the merchant's actual action. See
   // wiki/multi-shipment-design.md → "Order-status derivation".
   hookAfter(
     'changePaymentStatus',

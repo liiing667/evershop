@@ -25,7 +25,9 @@ const baseDefaults = {
     paymentStatus: {
       pending: { name: 'Pending', badge: 'default', isCancelable: true },
       paid: { name: 'Paid', badge: 'success', isCancelable: false },
-      canceled: { name: 'Canceled', badge: 'destructive', isCancelable: true }
+      // Terminal since the issue-#86 fix: a canceled payment can't be
+      // canceled again (the second cancel used to restock the order twice).
+      canceled: { name: 'Canceled', badge: 'destructive', isCancelable: false }
     },
     status: {
       new: { name: 'New', badge: 'default', isDefault: true, next: ['processing', 'canceled'] },
@@ -86,5 +88,16 @@ describe('cancelOrder.validateStatus rollup-cancelable', () => {
     expect(() =>
       validateStatusForTests('pending', 'totally_made_up_rollup')
     ).not.toThrow();
+  });
+
+  it('rejects a second cancel on an already-canceled payment (issue #86)', () => {
+    // The default `canceled` payment status is terminal now
+    // (isCancelable: false). Before the fix the second cancel was accepted
+    // and the restock ran twice. The shipment rollup being cancelable must
+    // not override the payment-side refusal.
+    expect(validateStatusForTests('canceled', 'pending')).toBe(false);
+    expect(validateStatusForTests('canceled', 'partially_shipped')).toBe(
+      false
+    );
   });
 });

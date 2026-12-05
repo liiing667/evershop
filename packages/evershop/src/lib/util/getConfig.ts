@@ -250,6 +250,7 @@ type ConfigStructure = {
         shipped?: boolean;
         partially_delivered?: boolean;
         delivered?: boolean;
+        partially_canceled?: boolean;
         canceled?: boolean;
       };
       reStockAfterCancellation: boolean;

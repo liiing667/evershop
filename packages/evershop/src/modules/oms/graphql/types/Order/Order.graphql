@@ -118,6 +118,13 @@ type Order implements ShoppingCart {
   paymentStatus: PaymentStatus
   shippingNote: String
   """
+  Free-text reason recorded when the whole order was canceled (the admin
+  Cancel Order dialog). NULL while the order is alive. Kept separately from
+  the activity-log comment so it survives log cleanup and can be shown next
+  to the payment/shipment terminal states on a partially-fulfilled order.
+  """
+  cancellationReason: String
+  """
   When the order was placed (`markOrderPlaced`): its payment was accepted,
   or its method needs none up front. Null while it is not placed.
   """
