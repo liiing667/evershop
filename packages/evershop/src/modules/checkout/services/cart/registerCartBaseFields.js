@@ -312,8 +312,10 @@ export function registerCartBaseFields(fields) {
       //   quoteTtlSeconds, return the cached value unchanged (no provider
       //   call). Otherwise re-quote.
       //
-      // Origin is intentionally not in the fingerprint — admin-config-time
-      // changes only.
+      // The fingerprint includes the shop origin (warehouse address), so a
+      // reconfigured store address invalidates the cache and re-quotes;
+      // recipient name/telephone and street lines are excluded, so editing
+      // only the phone keeps the cached quote.
       //
       // See wiki/shipping-provider-design.md → "Recompute on cart change".
       key: 'shipping_method_data',
@@ -346,7 +348,10 @@ export function registerCartBaseFields(fields) {
           }
 
           // Fast path: fingerprint match + TTL fresh → trust cached snapshot.
-          const fp = computeFingerprintFromCart(this);
+          // The fingerprint covers the shop origin too, so an admin moving
+          // the warehouse to another region forces the slow path and a
+          // carrier re-quote even though this customer's cart never changed.
+          const fp = await computeFingerprintFromCart(this);
           if (input.snapshot && input.fingerprint === fp) {
             const ttl = provider.quoteTtlSeconds;
             const age = input.quotedAt

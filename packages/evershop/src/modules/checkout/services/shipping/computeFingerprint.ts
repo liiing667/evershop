@@ -3,6 +3,7 @@ import type {
   ShippingContext,
   ShippingItem
 } from '../../../../types/shippingProvider.js';
+import { getOriginAddress } from './getOriginAddress.js';
 
 interface CartItemLike {
   getData(key: string): unknown;
@@ -61,17 +62,26 @@ function itemsSignature(
  * Compute a fingerprint for the cart's shipping-relevant state, directly from
  * the live cart DataObject. Used inside the `shipping_method_data` resolver.
  *
- * Origin is intentionally NOT in the fingerprint — origin changes when admin
- * reconfigures the store address, not when the customer changes the cart, and
- * is too rare an event to invalidate cached quotes per-cart.
+ * The shop origin IS part of the fingerprint: carriers price (and estimate
+ * delivery) from the warehouse the parcel ships FROM, so moving the store to
+ * another region invalidates every cached quote even when the customer's cart
+ * is untouched. The origin is read from the same store settings that
+ * `buildShippingContext` hands to providers via `getOriginAddress()`, so the
+ * hash moves exactly when the provider's input moves. `recipient`,
+ * `telephone`, street lines and `extra` stay excluded on both ends — editing
+ * only the recipient's phone must not invalidate a quote.
  */
-export function computeFingerprintFromCart(cart: CartLike): string {
+export async function computeFingerprintFromCart(
+  cart: CartLike
+): Promise<string> {
   const rawItems = cart.getItems().map((i) => {
     const productId = Math.trunc(toNumber(i.getData('product_id')));
     const qty = Math.trunc(toNumber(i.getData('qty')));
     return [productId, qty] as [number, number];
   });
+  const origin = await getOriginAddress();
   const payload = {
+    origin: pickAddressFields(origin),
     destination: pickAddressFields(
       cart.getData('shipping_address') as AddressLike | null | undefined
     ),
@@ -88,12 +98,15 @@ export function computeFingerprintFromCart(cart: CartLike): string {
  *
  * Produces the same hash as `computeFingerprintFromCart` for the same logical
  * cart state — the two helpers MUST stay in sync if the algorithm changes.
+ * The origin is read from `ctx.origin`, which `buildShippingContext` composes
+ * via the same `getOriginAddress()` the cart helper calls.
  */
 export function computeFingerprintFromCtx(ctx: ShippingContext): string {
   const rawItems = ctx.items.map(
     (i: ShippingItem) => [i.productId, i.qty] as [number, number]
   );
   const payload = {
+    origin: pickAddressFields(ctx.origin as AddressLike),
     destination: pickAddressFields(ctx.destination as AddressLike),
     totalWeight: ctx.totalWeight,
     totalValue: ctx.totalValue,

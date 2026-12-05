@@ -145,7 +145,7 @@ export async function resolveShippingQuote(
     provider_code: intent.provider_code,
     method_code: intent.method_code,
     snapshot: fresh,
-    fingerprint: computeFingerprintFromCart(cart),
+    fingerprint: await computeFingerprintFromCart(cart),
     quotedAt: new Date().toISOString()
   };
 }
